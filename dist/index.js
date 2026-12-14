@@ -350,6 +350,16 @@ var CascadeClient = class {
       if (detail.includes("Permission denied") || detail.includes("Authentication failed")) {
         throw new Error(`Cascade target SSH authentication failed for ${this.profileName}: ${detail}. If password authentication is required, specify the password in the target URL (e.g. ssh://user:pass@host) or via the password parameter.`);
       }
+      const windows = await this.probeWindows(signal);
+      if (windows) {
+        await this.logger.write("windows_target_rejected", {
+          profile: this.profileName,
+          shell: windows.shell,
+          user: windows.user,
+          usernameEnv: windows.usernameEnv ?? ""
+        });
+        throw new Error(formatWindowsTargetError(this.profileName, this.profile, windows));
+      }
       throw new Error(`Cascade target probe failed (code=${result.code}, signal=${result.signal}, stdout="${output.trim()}", stderr="${detail}")`);
     }
     const hostMatch = output.match(/host=([^\r\n]+)/);
@@ -359,6 +369,27 @@ var CascadeClient = class {
     if (/arch=(x86_64|amd64)/.test(output)) return "amd64";
     if (/arch=(aarch64|arm64)/.test(output)) return "arm64";
     throw new Error(`Unsupported Cascade target architecture: ${output.trim()}`);
+  }
+  /** 在 Linux 探测失败后识别 Windows 目标，读 shell、登录身份和 $env:USERNAME。 */
+  async probeWindows(signal) {
+    const powershell = await this.tryProbe(
+      "Write-Output ('os=' + $env:OS); Write-Output ('edition=' + $PSVersionTable.PSEdition); Write-Output ('version=' + $PSVersionTable.PSVersion.ToString()); Write-Output ('user=' + [Security.Principal.WindowsIdentity]::GetCurrent().Name); Write-Output ('username_env=' + $env:USERNAME)",
+      signal
+    );
+    const fromPowerShell = powershell ? parseWindowsPowerShellProbe(powershell) : void 0;
+    if (fromPowerShell) return fromPowerShell;
+    const command = await this.tryProbe("echo os=%OS%&whoami&echo username_env=%USERNAME%", signal);
+    return command ? parseWindowsCmdProbe(command) : void 0;
+  }
+  /** 执行一次短探测；中止继续抛出，其他失败交给下一种探测。 */
+  async tryProbe(command, signal) {
+    try {
+      const result = await this.runRouteCommand(command, void 0, 8e3, signal);
+      return result.stdout.toString("utf8");
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return void 0;
+    }
   }
   async startInternal(signal) {
     this.stderrTail = "";
@@ -768,6 +799,77 @@ function killChild(child) {
     closed,
     new Promise((resolve) => setTimeout(resolve, 5e3))
   ]);
+}
+function parseWindowsPowerShellProbe(output) {
+  const fields = probeFields(output);
+  if (!/^Windows_NT$/i.test(fields.get("os") ?? "")) return void 0;
+  const edition = fields.get("edition") ?? "";
+  const version = fields.get("version") ?? "";
+  const described = describePowerShell(edition, version);
+  return {
+    shell: described.shell,
+    shellKind: described.shellKind,
+    user: fields.get("user") || "\u672A\u77E5",
+    usernameEnv: fields.get("username_env")
+  };
+}
+function parseWindowsCmdProbe(output) {
+  const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const fields = probeFields(output);
+  if (!/^Windows_NT$/i.test(fields.get("os") ?? "")) return void 0;
+  const user = lines.find((line) => !line.includes("=")) || "\u672A\u77E5";
+  return { shell: "cmd", shellKind: "cmd", user, usernameEnv: fields.get("username_env") };
+}
+function probeFields(output) {
+  const fields = /* @__PURE__ */ new Map();
+  for (const line of output.split(/\r?\n/)) {
+    const match = line.trim().match(/^(os|edition|version|user|username_env)=(.*)$/i);
+    if (match?.[1] && match[2] !== void 0) fields.set(match[1].toLowerCase(), match[2].trim());
+  }
+  return fields;
+}
+function describePowerShell(edition, version) {
+  const match = version.match(/^(\d+)\.(\d+)/);
+  const major = match ? Number(match[1]) : NaN;
+  const minor = match ? Number(match[2]) : NaN;
+  if (/desktop/i.test(edition) && major === 5 && minor === 1) {
+    return { shell: "Windows PowerShell 5.1", shellKind: "powershell" };
+  }
+  if (major >= 7) return { shell: "PowerShell 7", shellKind: "powershell" };
+  const detail = [edition, version].filter(Boolean).join(" ");
+  return { shell: detail ? `\u5176\u4ED6\uFF08PowerShell ${detail}\uFF09` : "\u5176\u4ED6", shellKind: detail ? "powershell" : "other" };
+}
+function formatWindowsTargetError(profileName, profile, info) {
+  const username = info.usernameEnv ? `$env:USERNAME \u662F ${info.usernameEnv}\uFF0C\u8FD9\u662F sshd \u670D\u52A1\u73AF\u5883\u5E26\u8FDB\u6765\u7684\uFF0C\u4E0D\u662F\u767B\u5F55\u8EAB\u4EFD\uFF0C\u4E0D\u8981\u7528\u5B83\u5224\u65AD\u7528\u6237\u3002` : "$env:USERNAME \u53EF\u80FD\u662F sshd \u670D\u52A1\u73AF\u5883\u5E26\u8FDB\u6765\u7684\uFF0C\u4E0D\u662F\u767B\u5F55\u8EAB\u4EFD\uFF0C\u4E0D\u8981\u7528\u5B83\u5224\u65AD\u7528\u6237\u3002";
+  return [
+    `Cascade \u4E0D\u652F\u6301 Windows \u76EE\u6807 ${profileName}\u3002`,
+    `\u8FDC\u7AEF shell\uFF1A${info.shell}\u3002`,
+    `\u76EE\u6807\u7528\u6237\uFF1A${info.user}\u3002${username}`,
+    windowsInvocationAdvice(profile, info)
+  ].join("\n");
+}
+function windowsInvocationAdvice(profile, info) {
+  const example = windowsSshExample(profile);
+  const body = info.shellKind === "powershell" ? `\u91CC\u9762\u6309\u8FDC\u7AEF ${info.shell} \u5199\uFF0C\u591A\u6761\u8BED\u53E5\u7528\u5206\u53F7\uFF0C\u4E0D\u8981\u7528\u672A\u52A0\u5F15\u53F7\u7684 &` : `\u91CC\u9762\u6309\u8FDC\u7AEF ${info.shell} \u5199`;
+  if (!example) return `\u65E0\u6CD5\u7ED9\u51FA\u76F4\u63A5 ssh \u793A\u4F8B\u3002${body}\u3002`;
+  const hop = example.singleHop ? "" : `\u793A\u4F8B\u53EA\u8986\u76D6\u7B2C\u4E00\u8DF3 ${example.target}\u3002`;
+  if (process.platform === "win32") {
+    return `${hop}\u672C\u673A\u662F PowerShell\uFF0C\u7528 here-string \u8C03\u7528\uFF0C\u907F\u514D\u672C\u5730\u5C55\u5F00 $\u3002${body}\uFF1A
+${example.command} @'
+'@`;
+  }
+  return `${hop}\u672C\u673A\u4E0D\u662F PowerShell\uFF0C\u7528\u5355\u5F15\u53F7\u8C03\u7528\uFF0C\u907F\u514D\u672C\u5730\u5C55\u5F00 $\u3002${body}\uFF1A
+${example.command} '\u547D\u4EE4'`;
+}
+function windowsSshExample(profile) {
+  const layer = profile.route.find((item) => item.type === "ssh");
+  if (!layer) return void 0;
+  const target = layer.user && !layer.host.includes("@") ? `${layer.user}@${layer.host}` : layer.host;
+  const bits = ["ssh"];
+  if (layer.port) bits.push("-p", String(layer.port));
+  if (layer.jumpHosts?.length) bits.push("-J", layer.jumpHosts.join(","));
+  bits.push("-o", "BatchMode=yes", target);
+  return { command: bits.join(" "), target, singleHop: profile.route.length === 1 };
 }
 
 // src/target.ts

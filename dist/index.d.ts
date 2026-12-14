@@ -154,6 +154,10 @@ declare class CascadeClient {
     start(signal?: AbortSignal): Promise<void>;
     private runRouteCommand;
     private probeArchitecture;
+    /** 在 Linux 探测失败后识别 Windows 目标，读 shell、登录身份和 $env:USERNAME。 */
+    private probeWindows;
+    /** 执行一次短探测；中止继续抛出，其他失败交给下一种探测。 */
+    private tryProbe;
     private startInternal;
     private handleFrame;
     private failAll;

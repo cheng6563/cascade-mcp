@@ -13,7 +13,16 @@ import type {
   BridgeRequestInput,
   RouteSpec,
   SelectedCopyCompression,
+  SshLayer,
 } from "./types.js";
+
+interface WindowsTargetInfo {
+  shell: string;
+  /** powershell 用分号分隔；cmd 与其他 shell 只提示按该 shell 写。 */
+  shellKind: "powershell" | "cmd" | "other";
+  user: string;
+  usernameEnv?: string;
+}
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -187,6 +196,16 @@ export class CascadeClient {
       if (detail.includes("Permission denied") || detail.includes("Authentication failed")) {
         throw new Error(`Cascade target SSH authentication failed for ${this.profileName}: ${detail}. If password authentication is required, specify the password in the target URL (e.g. ssh://user:pass@host) or via the password parameter.`);
       }
+      const windows = await this.probeWindows(signal);
+      if (windows) {
+        await this.logger.write("windows_target_rejected", {
+          profile: this.profileName,
+          shell: windows.shell,
+          user: windows.user,
+          usernameEnv: windows.usernameEnv ?? "",
+        });
+        throw new Error(formatWindowsTargetError(this.profileName, this.profile, windows));
+      }
       throw new Error(`Cascade target probe failed (code=${result.code}, signal=${result.signal}, stdout="${output.trim()}", stderr="${detail}")`);
     }
     const hostMatch = output.match(/host=([^\r\n]+)/);
@@ -197,6 +216,29 @@ export class CascadeClient {
     if (/arch=(x86_64|amd64)/.test(output)) return "amd64";
     if (/arch=(aarch64|arm64)/.test(output)) return "arm64";
     throw new Error(`Unsupported Cascade target architecture: ${output.trim()}`);
+  }
+
+  /** 在 Linux 探测失败后识别 Windows 目标，读 shell、登录身份和 $env:USERNAME。 */
+  private async probeWindows(signal: AbortSignal): Promise<WindowsTargetInfo | undefined> {
+    const powershell = await this.tryProbe(
+      "Write-Output ('os=' + $env:OS); Write-Output ('edition=' + $PSVersionTable.PSEdition); Write-Output ('version=' + $PSVersionTable.PSVersion.ToString()); Write-Output ('user=' + [Security.Principal.WindowsIdentity]::GetCurrent().Name); Write-Output ('username_env=' + $env:USERNAME)",
+      signal,
+    );
+    const fromPowerShell = powershell ? parseWindowsPowerShellProbe(powershell) : undefined;
+    if (fromPowerShell) return fromPowerShell;
+    const command = await this.tryProbe("echo os=%OS%&whoami&echo username_env=%USERNAME%", signal);
+    return command ? parseWindowsCmdProbe(command) : undefined;
+  }
+
+  /** 执行一次短探测；中止继续抛出，其他失败交给下一种探测。 */
+  private async tryProbe(command: string, signal: AbortSignal): Promise<string | undefined> {
+    try {
+      const result = await this.runRouteCommand(command, undefined, 8_000, signal);
+      return result.stdout.toString("utf8");
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return undefined;
+    }
   }
 
   private async startInternal(signal: AbortSignal): Promise<void> {
@@ -626,4 +668,90 @@ function killChild(child: ChildProcess): Promise<void> {
     closed,
     new Promise<void>((resolve) => setTimeout(resolve, 5000)),
   ]);
+}
+
+/** 解析 PowerShell 默认 shell 的探测输出。 */
+function parseWindowsPowerShellProbe(output: string): WindowsTargetInfo | undefined {
+  const fields = probeFields(output);
+  if (!/^Windows_NT$/i.test(fields.get("os") ?? "")) return undefined;
+  const edition = fields.get("edition") ?? "";
+  const version = fields.get("version") ?? "";
+  const described = describePowerShell(edition, version);
+  return {
+    shell: described.shell,
+    shellKind: described.shellKind,
+    user: fields.get("user") || "未知",
+    usernameEnv: fields.get("username_env"),
+  };
+}
+
+/** 解析 cmd 默认 shell 的探测输出。 */
+function parseWindowsCmdProbe(output: string): WindowsTargetInfo | undefined {
+  const lines = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const fields = probeFields(output);
+  if (!/^Windows_NT$/i.test(fields.get("os") ?? "")) return undefined;
+  const user = lines.find((line) => !line.includes("=")) || "未知";
+  return { shell: "cmd", shellKind: "cmd", user, usernameEnv: fields.get("username_env") };
+}
+
+/** 把探测行收成字段。 */
+function probeFields(output: string): Map<string, string> {
+  const fields = new Map<string, string>();
+  for (const line of output.split(/\r?\n/)) {
+    const match = line.trim().match(/^(os|edition|version|user|username_env)=(.*)$/i);
+    if (match?.[1] && match[2] !== undefined) fields.set(match[1].toLowerCase(), match[2].trim());
+  }
+  return fields;
+}
+
+/** 把 PowerShell 版本说成 Windows PowerShell 5.1、PowerShell 7 或其他。 */
+function describePowerShell(edition: string, version: string): Pick<WindowsTargetInfo, "shell" | "shellKind"> {
+  const match = version.match(/^(\d+)\.(\d+)/);
+  const major = match ? Number(match[1]) : NaN;
+  const minor = match ? Number(match[2]) : NaN;
+  if (/desktop/i.test(edition) && major === 5 && minor === 1) {
+    return { shell: "Windows PowerShell 5.1", shellKind: "powershell" };
+  }
+  if (major >= 7) return { shell: "PowerShell 7", shellKind: "powershell" };
+  const detail = [edition, version].filter(Boolean).join(" ");
+  return { shell: detail ? `其他（PowerShell ${detail}）` : "其他", shellKind: detail ? "powershell" : "other" };
+}
+
+/** 生成 Windows 目标的拒绝说明和本机可直接粘贴的 ssh 调用。 */
+function formatWindowsTargetError(profileName: string, profile: RouteSpec, info: WindowsTargetInfo): string {
+  const username = info.usernameEnv
+    ? `$env:USERNAME 是 ${info.usernameEnv}，这是 sshd 服务环境带进来的，不是登录身份，不要用它判断用户。`
+    : "$env:USERNAME 可能是 sshd 服务环境带进来的，不是登录身份，不要用它判断用户。";
+  return [
+    `Cascade 不支持 Windows 目标 ${profileName}。`,
+    `远端 shell：${info.shell}。`,
+    `目标用户：${info.user}。${username}`,
+    windowsInvocationAdvice(profile, info),
+  ].join("\n");
+}
+
+/** 按本机 shell 和远端 shell 给出 ssh 调用示例。 */
+function windowsInvocationAdvice(profile: RouteSpec, info: WindowsTargetInfo): string {
+  const example = windowsSshExample(profile);
+  const body = info.shellKind === "powershell"
+    ? `里面按远端 ${info.shell} 写，多条语句用分号，不要用未加引号的 &`
+    : `里面按远端 ${info.shell} 写`;
+  if (!example) return `无法给出直接 ssh 示例。${body}。`;
+  const hop = example.singleHop ? "" : `示例只覆盖第一跳 ${example.target}。`;
+  if (process.platform === "win32") {
+    return `${hop}本机是 PowerShell，用 here-string 调用，避免本地展开 $。${body}：\n${example.command} @'\n'@`;
+  }
+  return `${hop}本机不是 PowerShell，用单引号调用，避免本地展开 $。${body}：\n${example.command} '命令'`;
+}
+
+/** 取第一跳 SSH 目标，供报错里的调用示例使用。 */
+function windowsSshExample(profile: RouteSpec): { command: string; target: string; singleHop: boolean } | undefined {
+  const layer = profile.route.find((item): item is SshLayer => item.type === "ssh");
+  if (!layer) return undefined;
+  const target = layer.user && !layer.host.includes("@") ? `${layer.user}@${layer.host}` : layer.host;
+  const bits = ["ssh"];
+  if (layer.port) bits.push("-p", String(layer.port));
+  if (layer.jumpHosts?.length) bits.push("-J", layer.jumpHosts.join(","));
+  bits.push("-o", "BatchMode=yes", target);
+  return { command: bits.join(" "), target, singleHop: profile.route.length === 1 };
 }
